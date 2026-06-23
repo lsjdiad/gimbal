@@ -1,0 +1,22 @@
+/*********************************************************************
+*
+*  Ozone project for DM-MC02 / STM32H723VGT6 gimbal firmware
+*
+*  Open this file with SEGGER Ozone.
+*  Build first: cmake --build --preset Debug
+*
+**********************************************************************
+*/
+
+void OnProjectLoad(void) {
+  Project.SetDevice("STM32H723VG");
+  Project.SetHostIF("USB", "0");
+  Project.SetTargetIF("SWD");
+  Project.SetTIFSpeed("4 MHz");
+
+  Project.AddRootPath(".");
+  Project.AddSvdFile("Debug/STM32H723.svd");
+  Project.SetOSPlugin("FreeRTOSPlugin_Cortex-M.js");
+
+  File.Open("build_new/gimbal.elf");
+}

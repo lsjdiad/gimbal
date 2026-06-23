@@ -1,0 +1,75 @@
+本文件只记录排查结论和建议改法；没有修改原始代码。
+
+新增文件
+- gimbal_control_examples.c
+  作用：给出三个参考片段：
+  1. 视觉丢失后的搜索状态机。
+  2. yaw 小误差不动时的最小电流补偿。
+  3. UART seq 跳帧统计思路。
+
+主要错误和原因
+
+1. 识别不到目标时 gimbal 当前会停止，而不是搜索
+
+gimbal_control.c 中 Gimbal_Update 的逻辑是：
+
+has_target = JetsonProtocol_GetTarget(&target);
+fresh = JetsonProtocol_IsFresh(GIMBAL_JETSON_TIMEOUT_MS);
+
+如果 has_target=0、fresh=0 或 target_valid=0，就直接 run_safe_output。
+run_safe_output 会 GM6020_Stop，并让 DM4310_Damping。
+
+所以只改上位机想让它“无目标时上下左右找目标”，下位机现在也会把 target_valid=0 解释成安全停机。更合理的改法是在下位机增加 SEARCH 模式：视觉丢失超过几帧后，yaw 低速左右扫，pitch 分层上下扫；一旦收到 valid 目标立刻退出搜索并重新跟踪。
+
+2. pitch/yaw 剩约 0.4 度不动，像是静摩擦/死区问题
+
+yaw 当前控制：
+
+yaw_current = KP * yaw_error + KI * integral - KD * yaw_rate
+GIMBAL_YAW_KP = 200
+GIMBAL_YAW_KI = 0
+
+当误差只有 0.4 deg 时，P 项大约 80 current。GM6020 带负载时这个电流很可能不足以克服静摩擦，所以会停在小误差附近。因为 KI=0，也没有积分继续推过去。
+
+建议：
+- 加最小输出补偿：只要误差大于允许死区，例如 0.05 到 0.10 deg，输出至少给一个能动起来的最小电流。
+- 或者给一个很小 KI，但要加积分限幅和目标丢失时清积分。
+- KD 项在低速反馈有噪声时可能抵消 P 项，调试时可以先降低 KD，看小误差是否能继续动。
+- 用 gimbal_status.yaw_current_cmd、gm6020.rpm、yaw_error_deg 同时观察，确认是“命令太小”还是“命令有但电机不动”。
+
+pitch 当前是 DM4310 MIT 位置模式：
+
+pitch_target = dm4310.position_rad + pitch_error_deg * deg_to_rad
+KP = 18
+KD = 0.8
+
+0.4 deg 约 0.007 rad，KP=18 时对应的位置刚度输出很小，也可能不足以克服俯仰轴静摩擦或重力偏置。可以尝试：
+- 适当提高 GIMBAL_PITCH_KP。
+- 加重力/静摩擦前馈 torque_nm。
+- 确认 DM4310 的反馈方向、零点和位置单位正确。
+- 确认 pitch_target 没被 GIMBAL_PITCH_TARGET_MIN_RAD/MAX_RAD 提前夹住。
+
+3. 串口“可能丢帧”的风险点
+
+STM32 端 usart.c 配了 DMA，但 jetson_protocol.c 实际使用的是 HAL_UART_Receive_IT 每次接收 1 字节。921600 波特率下字节间隔大约 10.8 us，如果系统里 CAN、SPI、FreeRTOS 中断比较忙，1 字节中断接收更容易 overrun。
+
+建议：
+- 先统计 seq 是否连续。上位机 VisionPacket 有 seq，下位机已解析 payload[0]，但目前没有记录 seq_gap_count。
+- 同时观察 crc_error_count、tail_error_count、rx_count。如果 rx_count 增长慢或 seq gap 增加，才算真丢帧。
+- 更稳的接收方式是 UART DMA circular + IDLE 中断，每次批量解析新增字节，而不是 1 字节中断。
+- 如果暂时不改 DMA，至少在 HAL_UART_ErrorCallback 里统计 ORE/FE/NE 错误来源，判断是不是过载。
+
+4. 上下位机目标更新方式会放大小延迟
+
+上位机只有视觉线程更新 latestTarget 后，串口线程才发新目标；下位机只有 rx_count 变化才 update_targets_from_vision。视觉检测慢、相机缓冲旧、串口丢帧都会让目标滞后。
+
+建议：
+- 下位机保留最后一次目标时间戳和 seq gap 统计。
+- 上位机发送频率可以固定到 100 到 200 Hz，视觉帧没更新时重复最近一次目标，但要带时间戳或 freshness。
+- 下位机搜索/跟踪分开，丢目标不要马上停，可以先短暂保持，超过阈值再搜索。
+
+推荐调试步骤
+- 先不要同时调 yaw 和 pitch。把 pitch 阻尼或保持，单独调 yaw 的最小电流和 PID。
+- 固定发送 yaw_error=1.0、0.5、0.2、0.1 deg，看最小能动阈值。
+- 记录 seq、rx_count、crc_error_count、tail_error_count、yaw_current_cmd、gm6020.rpm。
+- 如果 0.4 deg 时 yaw_current_cmd 很小，优先加最小电流或 KI；如果 yaw_current_cmd 很大但不动，查电机方向、CAN 命令、电源、机械卡滞。
